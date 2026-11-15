@@ -39,6 +39,17 @@ test('accepts complete coverage and the inclusive expiry boundary', () => {
   expect(getHostExpiryStatus(host, expiry - minute + 1, 1).ok).toBe(false)
 })
 
+test('treats one week as seven calendar days ending at 23:59', () => {
+  const start = Date.parse('2026-11-15T17:00:00.000Z') // 16 Nov 00:00 WIB
+  const calendarWeekMinutes = 7 * 24 * 60 - 1
+
+  expect(getHostExpiryStatus({ exp: '22/11/2026' }, start, calendarWeekMinutes).ok).toBe(true)
+  expect(getHostExpiryStatus({ exp: '21/11/2026' }, start, calendarWeekMinutes)).toMatchObject({
+    ok: false,
+    reason: 'ACCOUNT_EXPIRES_DURING_BOOKING',
+  })
+})
+
 test('interprets a date-only expiry as end of day Asia/Jakarta', () => {
   expect(getHostExpiryStatus(host, Date.parse('2026-10-08T16:59:59.999Z'), 0).ok).toBe(true)
   expect(getHostExpiryStatus(host, Date.parse('2026-10-08T17:00:00.000Z'), 0).ok).toBe(false)

@@ -109,6 +109,7 @@ const { core, isProduction } = require('./config/midtrans')
 const USE_POLLING = false // Durable webhook worker is authoritative; transaction-list polling is redundant.
 const { matchPendingOrder, startWebhookWorker } = require('./options/midtrans-webhook')
 const { completeDeposit, finishDepositUx, matchPendingDeposit } = require('./lib/deposit-payment')
+const { parseZoomDuration } = require('./lib/zoom-calendar-duration')
 const ZOOM_MANUAL_SUPPORT = 'Kalau tetap kosong atau bermasalah, chat admin: wa.me/6287887842985 agar pesanan diproses manual.'
 
 // Centralized, minimal send throttling + retry to avoid bursty spam patterns
@@ -455,62 +456,6 @@ setInterval(clearExpiredCache, 10 * 60 * 1000)
  * Parse fleksibel durasi: "60", "60 menit", "2 jam", "1 hari", "1 minggu", "1 bulan"
  * @returns {{ minutes: number, raw: string } | null}
  */
-function parseZoomDuration(input) {
-  if (!input) return null
-  const raw = String(input).trim()
-  if (!raw) return null
-
-  const m = raw
-    .toLowerCase()
-    .match(
-      /^(\d+(?:[.,]\d+)?)\s*(menit|minute|minutes|min|m|jam|hour|hours|h|j|hari|day|days|d|minggu|week|weeks|w|bulan|month|months|mo)?$/i
-    )
-  if (!m) return null
-  const n = parseFloat(m[1].replace(',', '.'))
-  if (!Number.isFinite(n) || n <= 0) return null
-  const unit = (m[2] || 'menit').toLowerCase()
-
-  let minutes
-  let unitKind // 'minute' | 'hour' | 'day'
-  if (['menit', 'minute', 'minutes', 'min', 'm'].includes(unit)) {
-    minutes = n
-    unitKind = 'minute'
-  } else if (['jam', 'hour', 'hours', 'h', 'j'].includes(unit)) {
-    minutes = n * 60
-    unitKind = 'hour'
-  } else if (
-    [
-      'hari',
-      'day',
-      'days',
-      'd',
-      'minggu',
-      'week',
-      'weeks',
-      'w',
-      'bulan',
-      'month',
-      'months',
-      'mo',
-    ].includes(unit)
-  ) {
-    const days = ['minggu', 'week', 'weeks', 'w'].includes(unit)
-      ? 7
-      : ['bulan', 'month', 'months', 'mo'].includes(unit)
-        ? 30
-        : 1
-    minutes = n * 60 * 24 * days
-    unitKind = 'day'
-  } else {
-    minutes = n
-    unitKind = 'minute'
-  }
-
-  minutes = Math.round(minutes)
-  if (minutes <= 0) return null
-  return { minutes, raw, unitKind }
-}
-
 /**
  * Parse form multi-line untuk pembuatan Zoom meeting.
  * Field yang didukung (case-insensitive): Nama Meet, Tgl, Jam, Durasi, Password, Timezone
@@ -572,6 +517,7 @@ function parseZoomForm(text) {
   }
   result.durationMinutes = dur.minutes
   result.durationRaw = dur.raw
+  result.calendarDays = dur.calendarDays || null
 
   const isFullDay = dur.unitKind === 'day'
   if (!isFullDay && !fields.time) {
@@ -579,9 +525,9 @@ function parseZoomForm(text) {
     return result
   }
 
-  // Sanity: Zoom max 43200 menit (30 hari)
+  // Sanity: calendar access is capped at 30 days; elapsed duration stays at 30 days.
   if (result.durationMinutes > 43200) {
-    result._errors.push('Durasi melebihi batas Zoom (maks 30 hari / 43200 menit)')
+    result._errors.push('Durasi melebihi batas Zoom (maks 30 hari)')
     return result
   }
 
@@ -641,7 +587,10 @@ function parseZoomForm(text) {
   }
 
   result.startTimeIso = mom.format('YYYY-MM-DDTHH:mm:ss')
-  result.startTimeHuman = mom.format('DD MMM YYYY HH:mm')
+  result.startTimeHuman = isFullDay
+    ? `${mom.format('DD MMM YYYY')} 00:00`
+    : mom.format('DD MMM YYYY HH:mm')
+  result.endTimeHuman = mom.clone().add(result.durationMinutes, 'minutes').format('DD MMM YYYY HH:mm')
   result.isFullDay = isFullDay
 
   return result
@@ -651,7 +600,7 @@ function buildZoomFormTemplate() {
   return [
     'Nama Meet: Rapat Koordinasi',
     'Tgl: 2026-05-20',
-    'Jam: 14:00',
+    'Jam: 14:00 (diabaikan untuk durasi hari/minggu/bulan)',
     'Durasi: 1 jam / 2 jam / 3 jam / 1 hari / 1 minggu / 1 bulan',
     'Password: rahasia1',
   ].join('\n')
@@ -662,6 +611,14 @@ function buildZoomAgenda(detail) {
   const start = moment.tz(detail.startTimeIso, tz)
   const end = start.clone().add(Number(detail.durationMinutes || 0), 'minutes')
   const tzShort = (tz.split('/').pop() || tz).replace(/_/g, ' ')
+
+  if (detail.isFullDay) {
+    return [
+      `Periode: ${start.format('YYYY-MM-DD')} 00:00 - ${end.format('YYYY-MM-DD')} 23:59`,
+      `Durasi: ${detail.durationRaw}`,
+      `Zona waktu: ${tzShort}`,
+    ].join('\n')
+  }
 
   return [
     `Tanggal: ${start.format('YYYY-MM-DD')}`,
