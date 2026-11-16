@@ -38,3 +38,29 @@ test('SQL capacity conflict skips host and claims the next active host', async (
   expect(result.host.accountId).toBe('free')
   expect(claimCreate).toHaveBeenCalledTimes(2)
 })
+
+test('paid earmarked host SQL conflict falls back to another active host', async () => {
+  const hosts = pool.loadPool(100)
+  const claimCreate = jest.fn(async ({ host }) => {
+    if (host.accountId === 'busy') throw new Error('zoom host capacity exceeded')
+    return { status: 'creating', claim_token: 'token' }
+  })
+
+  const result = await pool.createMeetingOnHost({
+    tier: 100,
+    poolTier: 100,
+    host: hosts[0],
+    topic: 'paid fallback',
+    startTimeIso: '2030-01-01T00:00:00',
+    durationMinutes: 60,
+    timezone: 'Asia/Jakarta',
+    startAtUtcMs: Date.parse('2030-01-01T00:00:00Z'),
+    allowFallback: true,
+    claimCreate,
+    finishCreate: jest.fn(async () => {}),
+  })
+
+  expect(result.ok).toBe(true)
+  expect(result.host.accountId).toBe('free')
+  expect(claimCreate).toHaveBeenCalledTimes(2)
+})
