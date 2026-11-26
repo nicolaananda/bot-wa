@@ -47,7 +47,7 @@ test('does not count the same account twice when registered in two pools', () =>
   expect(zoomPool.loadHostsForTier(500)).toHaveLength(1)
 })
 
-test('keeps 100p orders inside the 100p pool', () => {
+test('uses 300p as fallback for 100p orders after the 100p pool', () => {
   const files = {
     'zoom-pool-100.json': host('account-100'),
     'zoom-pool-300.json': host('account-300'),
@@ -61,5 +61,6 @@ test('keeps 100p orders inside the 100p pool', () => {
   zoomPool.clearCache()
   expect(zoomPool.loadHostsForTier(100).map(({ host: item, capacityTier }) => [item.accountId, capacityTier])).toEqual([
     ['account-100', 100],
+    ['account-300', 300],
   ])
 })
