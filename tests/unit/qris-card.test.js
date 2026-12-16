@@ -8,7 +8,7 @@ test('kartu portrait mempertahankan QR dan ornamen di luar bounding box', async 
   const raw = await QRCode.toBuffer(payload, { width: 800, margin: 4, color: { dark: '#000000', light: '#ffffff' } })
   const card = await createQrisCard({ qr: raw, amount: 10000, orderId: 'DEP-TEST', expiresAt: Date.now() + 1800000 })
   const image = await loadImage(card)
-  expect([image.width, image.height]).toEqual([1080, 1500])
+  expect([image.width, image.height]).toEqual([1080, 1920])
 
   const { qrBox } = QRIS_CARD_LAYOUT
   const canvas = createCanvas(image.width, image.height)
