@@ -346,6 +346,13 @@ app.post('/webhook/gowa', async (req, res) => {
       bytes: req.rawBody?.length || 0
     });
 
+    if (process.env.DURABLE_GOWA_INGRESS === '1') {
+      const { DurableIngress } = require('../lib/durable-ingress');
+      const { pool } = require('../config/postgres');
+      await new DurableIngress(pool).admit(webhookData);
+      return res.status(200).json({ success: true, status: 'persisted' });
+    }
+
     // Publish to Redis for bot to consume
     // Check if redisClient exists and is ready (ioredis uses .status, but we can check existence too)
     const redisClient = getRedis();

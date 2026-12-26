@@ -1,0 +1,17 @@
+[Unit]
+Description=Pool-only Zoom1000 license repair (verified API readback)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/me/bot-wa
+ExecStart=/usr/bin/flock -n /var/lib/bot-wa-zoom1000-repair/run.lock /usr/bin/node /root/me/bot-wa/scripts/zoom1000-repair.js --apply
+User=root
+UMask=0077
+StateDirectory=bot-wa-zoom1000-repair
+TimeoutStartSec=12min
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/bot-wa-zoom1000-repair

@@ -160,7 +160,10 @@ const { isRedisAvailable, closeRedis } = require('./config/redis')
 })()
 
 async function startnicola() {
-  if (p0Store) await p0Store.assertSchemaReady()
+  if (p0Store) {
+    await p0Store.assertSchemaReady()
+    if (!global.productReservationSweeper) global.productReservationSweeper = await require('./lib/product-stock-reservation').startSweeper(undefined, console.error, async () => { if (global.db?.refreshReservationState) await global.db.refreshReservationState() })
+  }
   console.log(
     chalk.bold.green(
       figlet.textSync('Velzzy', {
@@ -285,13 +288,36 @@ async function startnicola() {
         }
       })
 
-      subscriber.on('message', (channel, message) => {
+      const { createDrainGate } = require('./lib/background-drain')
+      const legacyAdmission = createDrainGate()
+      global.drainBotIngress = () => legacyAdmission.drain()
+      if (process.env.DURABLE_GOWA_INGRESS === '1') {
+        const { DurableIngress } = require('./lib/durable-ingress')
+        const { pool } = require('./config/postgres')
+        const ingress = new DurableIngress(pool)
+        // Existing processing claims remain quarantined to their sender, never replayed.
+        console.log("[INGRESS] Durable command processing ready (no global pause)")
+        global.drainBotIngress = () => ingress.drain()
+        // Bound parallel senders; SQL claims preserve ordering for each sender.
+        let busy = 0
+        const tick = async () => {
+          if (busy >= 8 || ingress.stopping) return
+          busy++
+          try { await ingress.dispatchOne(payload => nicola.handleWebhook(payload)) }
+          catch (error) { console.error('[INGRESS] Dispatch quarantined:', error.message) }
+          finally { busy-- }
+        }
+        const poll = setInterval(tick, 250)
+        poll.unref()
+      }
+
+      subscriber.on('message', async (channel, message) => {
         try {
           const parsedMessage = JSON.parse(message)
 
-          if (channel === 'gowa:messages') {
+          if (channel === 'gowa:messages' && process.env.DURABLE_GOWA_INGRESS !== '1') {
             console.log('[REDIS-SUB] Received message from webhook')
-            nicola.handleWebhook(parsedMessage)
+            await legacyAdmission.run(() => nicola.handleWebhook(parsedMessage))
           }
         } catch (error) {
           console.error('[REDIS-SUB] Error processing message:', error.message)
@@ -381,12 +407,11 @@ async function startnicola() {
         if (mek.key && mek.key.remoteJid === 'status@broadcast') continue // Changed from return to continue
         if (mek.key.id.startsWith('BAE5') && mek.key.id.length === 16) continue // Changed from return to continue
         // ponytail: observe current fan-out first; cap concurrency only after traffic measurements.
-        void perf.measure('message', () => require('./index')(nicola, m, mek)).catch((error) => {
-          console.error('[BOT] Message handler failed:', error)
-        })
+        await perf.measure('message', () => require('./index')(nicola, m, mek))
       }
     } catch (err) {
       console.log(err)
+      throw err
     }
   })
 

@@ -1,0 +1,9 @@
+const {test}=require('node:test');const assert=require('node:assert/strict');const {purchaseSpec,prepareDelivery}=require('../lib/purchase-otp');
+process.env.OTP_BOT_API_KEY='test-only';
+function fixture(items=['a@ghzm.us|password']){let d={id:1,claim_token:'claim',payload:{text:'account',otpPurchase:purchaseSpec({productId:'netflix',items})}};let db={query:async(sql,p)=>{d.payload=JSON.parse(p[2]);return {rows:[{id:1}]}}};return {d,db}}
+test('only Netflix; duplicate slots preserved',()=>{assert.equal(purchaseSpec({productId:'canva',items:[]}),undefined);assert.equal(purchaseSpec({productId:'nf',productName:'Netflix',items:['a@ghzm.us|p','a@ghzm.us|p']}).accounts.length,2)})
+test('tokens included; delivery retry reuses token; metadata stripped',async()=>{const {d,db}=fixture();let calls=0;const post=async()=>{calls++;return {data:{email:'a@ghzm.us',token:'testtoken'}}};let p=await prepareDelivery(d,db,post);assert.match(p.text,/testtoken/);assert.equal(p.otpPurchase,undefined);await prepareDelivery(d,db,post);assert.equal(calls,1)})
+test('timeout quarantines, never issues again',async()=>{let {d,db}=fixture();let calls=0;const post=async()=>{calls++;throw Error('timeout')};await assert.rejects(prepareDelivery(d,db,post));await assert.rejects(prepareDelivery(d,db,post));assert.equal(calls,1)})
+test('unsupported domain keeps account delivery with explicit guidance',async()=>{let {d,db}=fixture();let p=await prepareDelivery(d,db,async()=>{throw {response:{status:400}}});assert.match(p.text,/Hubungi admin/);assert.equal(d.payload.otpPurchase.accounts[0].state,'unsupported')})
+test('rate rejection retries safely',async()=>{let {d,db}=fixture();await assert.rejects(prepareDelivery(d,db,async()=>{throw {response:{status:429}}}),e=>e.preSend===true);assert.equal(d.payload.otpPurchase.accounts[0].state,'pending')})
+test('non Netflix untouched',async()=>{assert.deepEqual(await prepareDelivery({payload:{text:'hello'}},{}),{text:'hello'})})

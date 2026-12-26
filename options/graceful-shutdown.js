@@ -13,6 +13,20 @@ async function gracefulShutdown(signal) {
   isShuttingDown = true;
   console.log(`\n[SHUTDOWN] Received ${signal || 'SIGINT/SIGTERM'}. Starting graceful shutdown...`);
   
+  // Do not flush snapshots/close databases until admitted business handlers finish.
+  if (typeof global.drainBotIngress === 'function') {
+    try {
+      await global.drainBotIngress();
+      if (global.depositMonitor) await global.depositMonitor.drain();
+      if (typeof global.stopMidtransDurableWorker === 'function') await global.stopMidtransDurableWorker();
+      if (typeof global.drainDeliveryOutbox === 'function') await global.drainDeliveryOutbox();
+    }
+    catch (error) {
+      console.error('[SHUTDOWN] Ingress drain failed; refusing clean shutdown:', error.message);
+      isShuttingDown = false;
+      return;
+    }
+  }
   const shutdownTasks = [];
   
   // 1. Cleanup timeouts

@@ -167,11 +167,12 @@ async function ensureWebhookSchema(pg) {
 }
 
 function startWebhookWorker(options, intervalMs = 500) {
-  let stopped = false; let timer; let monitorTimer;
+  let stopped = false; let timer; let monitorTimer; let active;
   const monitorState = { heartbeatAt: null, stuckAlertActive: false };
   const run = async () => {
     if (stopped) return;
-    try { while (await processNextWebhook(options)) {} } catch (error) { console.error('[Webhook worker]', error.message); }
+    try { while (!stopped) { active = processNextWebhook(options); if (!await active) break; } } catch (error) { console.error('[Webhook worker]', error.message); }
+    finally { active = null; }
     if (!stopped) timer = setTimeout(run, intervalMs);
   };
   const monitor = async () => {
@@ -182,7 +183,7 @@ function startWebhookWorker(options, intervalMs = 500) {
   };
   ensureWebhookSchema(options.pg).then(() => { run(); monitor(); })
     .catch(error => console.error('[Webhook worker] schema migration failed:', error.message));
-  return () => { stopped = true; clearTimeout(timer); clearTimeout(monitorTimer); };
+  return async () => { stopped = true; clearTimeout(timer); clearTimeout(monitorTimer); await active; };
 }
 
 module.exports = { createWebhookHandler, ensureWebhookSchema, eventKey, matchPendingOrder, persistWebhook,

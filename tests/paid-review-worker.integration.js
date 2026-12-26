@@ -1,0 +1,20 @@
+require('dotenv').config({path:'/root/me/bot-wa/.env',quiet:true});
+const assert=require('node:assert/strict');
+const {pool}=require('../config/postgres');const store=require('../lib/p0-store');
+(async()=>{const c=await pool.connect();const db={connect:async()=>({query:(...a)=>c.query(...a),release(){}})};try{
+await c.query(`CREATE TEMP TABLE business_orders(order_id text PRIMARY KEY,user_id text,status text,updated_at timestamptz);
+CREATE TEMP TABLE order_fulfillments(order_id text,status text,updated_at timestamptz);
+CREATE TEMP TABLE delivery_outbox(id bigint,order_id text,dedupe_key text,status text,claim_token text,sent_at timestamptz,last_error text,error_class text,provider_receipt jsonb,payload jsonb);
+CREATE TEMP TABLE kv_store(key text,value jsonb,updated_at timestamptz);
+INSERT INTO business_orders VALUES('o','u','manual_review',now());
+INSERT INTO order_fulfillments VALUES('o','delivery_pending',now());
+INSERT INTO delivery_outbox VALUES(1,'o','o:paid-manual-review','sending','t',NULL,NULL,NULL,NULL,'{}');
+INSERT INTO kv_store VALUES('order','{"u":{"orderId":"o","status":"manual_review"}}',now());`);
+assert.equal(await store.finishDelivery(1,'t',null,db,{id:'synthetic-no-send'}),true);
+assert.equal((await c.query('SELECT status FROM delivery_outbox')).rows[0].status,'sent');
+assert.equal((await c.query('SELECT status FROM order_fulfillments')).rows[0].status,'delivery_pending','notice must not finalize fulfillment');
+assert.equal((await c.query('SELECT status FROM business_orders')).rows[0].status,'manual_review');
+assert.equal(await store.clearDeliveredLegacyOrder('u','o',db),null);
+assert.equal((await c.query("SELECT value FROM kv_store WHERE key='order'")).rows[0].value.u.orderId,'o');
+console.log('PASS notice accepted only: fulfillment/manual_review/pending context unchanged; no sends');
+}finally{c.release();await pool.end();}})().catch(e=>{console.error(e);process.exitCode=1;});

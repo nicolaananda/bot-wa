@@ -108,7 +108,8 @@ async function clearDeliveredPending(sender) {
 const { core, isProduction } = require('./config/midtrans')
 const USE_POLLING = false // Durable webhook worker is authoritative; transaction-list polling is redundant.
 const { matchPendingOrder, startWebhookWorker } = require('./options/midtrans-webhook')
-const { completeDeposit, finishDepositUx, matchPendingDeposit } = require('./lib/deposit-payment')
+const { cancelDeposit, completeDeposit, finishDepositUx, matchPendingDeposit } = require('./lib/deposit-payment')
+const depositMonitor = global.depositMonitor || (global.depositMonitor = require('./lib/background-drain').createDrainGate())
 const { parseZoomDuration } = require('./lib/zoom-calendar-duration')
 const ZOOM_MANUAL_SUPPORT = 'Kalau tetap kosong atau bermasalah, chat admin: wa.me/6287887842985 agar pesanan diproses manual.'
 
@@ -648,6 +649,14 @@ moment.tz.setDefault('Asia/Jakarta').locale('id')
 // Global listener untuk webhook Midtrans (harus di luar module.exports agar bisa akses global)
 let globalRonzz = null
 let deliveryOutboxTimer = null
+let deliveryOutboxActive = null
+let deliveryOutboxStopping = false
+
+global.drainDeliveryOutbox = async () => {
+  deliveryOutboxStopping = true
+  if (deliveryOutboxTimer) clearInterval(deliveryOutboxTimer)
+  await deliveryOutboxActive
+}
 
 function startDeliveryOutboxWorker(client) {
   if (client) {
@@ -655,12 +664,12 @@ function startDeliveryOutboxWorker(client) {
     initializeAutoDeleteManager(client)
   }
   if (!p0Store || deliveryOutboxTimer) return
-  const tick = async () => {
+  const work = async () => {
     const client = globalRonzz || global.gowaAdapter
     if (!client) return
     try {
       while (
-        await p0Store.runDeliveryOutboxOnce(
+        !deliveryOutboxStopping && await p0Store.runDeliveryOutboxOnce(
           (destination, payload) => client.sendMessage(destination, payload),
           pg
         )
@@ -669,6 +678,11 @@ function startDeliveryOutboxWorker(client) {
       // Payloads and provider errors may contain credentials or destinations.
       console.error('[DELIVERY-OUTBOX] worker failed')
     }
+  }
+  const tick = () => {
+    if (deliveryOutboxStopping || deliveryOutboxActive) return
+    deliveryOutboxActive = work().finally(() => { deliveryOutboxActive = null })
+    return deliveryOutboxActive
   }
   deliveryOutboxTimer = setInterval(tick, 5000)
   deliveryOutboxTimer.unref?.()
@@ -816,7 +830,7 @@ if (!global.midtransWebhookListenerSetup) {
         if (result.credited) {
           await db.appendTransaction(result.item, { persist: false })
         }
-        delete db.data.orderDeposit[sender]
+        if (db.data.orderDeposit[sender] === order) delete db.data.orderDeposit[sender]
         if (!(await db.saveOrderDeposits())) throw new Error('Failed to clear durable deposit context')
         // Financial commit and context removal are authoritative; UX failures never retry credit.
         const client = globalRonzz || global.gowaAdapter
@@ -966,7 +980,16 @@ if (!global.midtransWebhookListenerSetup) {
       if (p0Store && correlation.matchedBy !== 'static_settlement' &&
         (correlation.matchedBy !== 'correlation' || !(await p0Store.confirmPaidOrder({
           providerOrderId: webhookOrderId, orderId, userId: sender, amount: webhookAmount,
-        }, pg)))) throw new Error('Paid order correlation requires manual review')
+        }, pg)))) {
+        if (await p0Store.queuePaidManualReviewNotice({
+          orderId, userId: sender, amount: webhookAmount,
+          eventKey: webhookData.eventKey, authenticated: webhookData.authenticated === true,
+        }, pg)) {
+          order.status = 'manual_review'
+          await db.saveOrders()
+        }
+        throw new Error('Paid order correlation requires manual review')
+      }
       if (p0Store && !(await p0Store.claimFulfillment(orderId, pg))) {
         console.log(`[MID-GLOBAL] Fulfillment already claimed: ${orderId}`)
         return
@@ -1385,6 +1408,18 @@ if (!global.midtransWebhookListenerSetup) {
 
       console.log(`✅ [MID-GLOBAL] Processing payment for order: ${orderId}, RefId: ${reffId}`)
 
+      if (p0Store) {
+        const held=await require('./lib/product-stock-reservation').consume({orderId,productId,quantity:jumlah},pg)
+        if(!held && !Array.isArray(order.fulfillmentReservation)) {
+          await pg.query(`UPDATE business_orders SET status='manual_review',updated_at=now() WHERE order_id=$1 AND status IN ('pending','processing','delivery_pending')`,[orderId])
+          return
+        }
+        if(held) {
+          order.fulfillmentReservation=held
+          await pg.query(`UPDATE kv_store SET value=jsonb_set(value,ARRAY[$1::text,'fulfillmentReservation'],$3::jsonb),updated_at=now() WHERE key='order' AND value->$1->>'orderId'=$2`,[sender,orderId,JSON.stringify(held)])
+          await db.refreshProductSnapshot(productId)
+        }
+      }
       // 🔒 CRITICAL: Check stock availability BEFORE marking as processed
       // This prevents race condition where customer pays but stock is empty
       const currentStock = db.data.produk[productId].stok.length
@@ -1483,12 +1518,12 @@ if (!global.midtransWebhookListenerSetup) {
         const dataAkun = i.split('|')
         detailParts.push(
           `│ 📧 Email: ${dataAkun[0] || 'Tidak ada'}`,
-          `│ 🔐 Password: ${dataAkun[1] || 'Tidak ada'}`,
-          `│ 👤 Profil: ${dataAkun[2] || 'Tidak ada'}`,
-          `│ 🔢 Pin: ${dataAkun[3] || 'Tidak ada'}`,
-          `│ 🔒 2FA: ${dataAkun[4] || 'Tidak ada'}`,
-          ''
+          `│ 🔐 Password: ${dataAkun[1] || 'Tidak ada'}`
         )
+        if (dataAkun[2]) detailParts.push(`│ 👤 Profil: ${dataAkun[2]}`)
+        if (dataAkun[3]) detailParts.push(`│ 🔢 Pin: ${dataAkun[3]}`)
+        if (dataAkun[4]) detailParts.push(`│ 🔒 2FA: ${dataAkun[4]}`)
+        detailParts.push('')
       })
 
       if (db.data.produk[productId].snk) {
@@ -1514,7 +1549,7 @@ if (!global.midtransWebhookListenerSetup) {
       if (p0Store) {
         const deliveries = [{
           destination: sender,
-          payload: { text: detailAkunCustomer },
+          payload: { text: detailAkunCustomer, otpPurchase: require('./lib/purchase-otp').purchaseSpec({ productId, productName: db.data.produk[productId].name, items: dataStok }) },
           dedupeKey: `${orderId}:account`,
         }]
         if (from.endsWith('@g.us')) deliveries.push({
@@ -2282,6 +2317,22 @@ module.exports = async (nicola, m, mek) => {
 
             const flowIsPool = !!db.data.zoomFlow[sender].poolMode
             const flowIsBuy = !!db.data.zoomFlow[sender].buyMode
+            // Daily-priced purchases reserve the whole calendar day, not only the submitted hours.
+            if (flowIsBuy && !parsed.isFullDay) {
+              const price = zoomPricing.calculatePrice(
+                parsed.durationMinutes, false, Number(db.data.zoomFlow[sender].tier || 100)
+              )
+              if (price.billedUnit === 'day') {
+                const start = moment.tz(parsed.startTimeIso, parsed.timezone).startOf('day')
+                parsed.calendarDays = price.billedQty
+                parsed.durationMinutes = price.billedQty * 1440 - 1
+                parsed.durationRaw = `${price.billedQty} hari`
+                parsed.isFullDay = true
+                parsed.startTimeIso = start.format('YYYY-MM-DDTHH:mm:ss')
+                parsed.startTimeHuman = start.format('DD MMM YYYY HH:mm')
+                parsed.endTimeHuman = start.clone().add(parsed.durationMinutes, 'minutes').format('DD MMM YYYY HH:mm')
+              }
+            }
             reply(
               flowIsBuy
                 ? '⏳ Mengecek ketersediaan & memproses pembelian...'
@@ -3899,7 +3950,31 @@ _Silahkan transfer dengan nomor yang sudah tertera, jika sudah harap kirim bukti
       }
     }
 
+    // OTP guide auto-reply: preserve explicit service/admin commands.
+    if (
+      !fromMe &&
+      /\botp\b/i.test(chats) &&
+      (command === 'otp' ? /^[^\p{L}\p{N}]*otp[^\p{L}\p{N}]*$/iu.test(chats) :
+        !['buy', 'buynow', 'setpromotext'].includes(command))
+    ) {
+      return reply(`*Cara Mengambil OTP*
+
+1. Buka *https://otp.ghzm.us*
+2. Masukkan *email dan token* yang diberikan admin. Bisa pakai tombol *Paste*
+3. Pilih layanan yang sesuai: *ChatGPT, Zoom, atau Netflix*
+4. Mulai menunggu di halaman OTP, lalu minta kode OTP dari aplikasi/website layanan tersebut.
+5. Setelah email ditemukan, tekan *Buka pesan* untuk melihat kode OTP.
+
+⚠️ *Token hanya untuk sekali buka pesan.* Pastikan layanan yang dipilih sudah benar.
+
+Kalau belum masuk dalam 1 menit, tekan *Retry*, lalu minta OTP baru. Tidak perlu mengganti token selama pesan belum dibuka.`)
+    }
+
     switch (command) {
+      case 'addtoken': {
+        return require('./lib/ghzm-otp').handleAddToken({ isOwner, isGroup, isGroupAdmin: isGroupAdmins, email: q, reply })
+      }
+
       case 'menu':
       case 'help': {
         if (isGroup) return reply('Menu pelanggan hanya tersedia melalui chat pribadi.')
@@ -5296,7 +5371,11 @@ Jika pesan ini sampai, sistem berfungsi normal.`
           if (!q) return reply(`Contoh: ${prefix + command} idproduk`)
           if (!db.data.produk[q]) return reply(`Produk dengan ID *${q}* tidak ada di database`)
 
-          delete db.data.produk[q]
+          try {
+            await db.deleteProduct(q)
+          } catch {
+            return reply('Produk memiliki reservasi atau order aktif; tidak dapat dihapus.')
+          }
 
           // Schedule save after product deleted
           if (typeof global.scheduleSave === 'function') {
@@ -6032,296 +6111,28 @@ Jika pesan ini sampai, sistem berfungsi normal.`
               `📝 [DEPOSIT] Order created: ${orderId}, Amount: Rp${totalAmount}, Sender: ${sender}`
             )
 
-            // Setup webhook listener untuk payment-completed event
-            const paymentListener = async (webhookData) => {
-              try {
-                const { orderId: webhookOrderId, transactionStatus, gross_amount } = webhookData
-
-                // Match berdasarkan totalAmount
-                const order = db.data.orderDeposit[sender]
-                if (order?.orderId !== orderId || order.processed ||
-                  (order.status && order.status !== 'awaiting_payment')) return
-
-                const webhookAmount = Number(gross_amount || webhookData.gross_amount || 0)
-                const orderAmount = Number(totalAmount)
-                const amountDiff = Math.abs(webhookAmount - orderAmount)
-                const isAmountMatch = amountDiff < 1 // Tolerance untuk handle decimal
-                const isStatusPaid = /(settlement|capture)/i.test(String(transactionStatus))
-
-                console.log(
-                  `🔍 [DEPOSIT-LOCAL] Checking webhook: Amount Rp${webhookAmount}, Order Amount Rp${orderAmount}, Diff: Rp${amountDiff.toFixed(2)}, Match: ${isAmountMatch}`
-                )
-
-                // Match jika amount sama (dengan tolerance) dan status paid
-                if (isAmountMatch && isStatusPaid) {
-                  console.log(
-                    `✅ [DEPOSIT] Webhook payment detected: ${orderId}, Amount: ${webhookAmount}`
-                  )
-
-                  // Remove listener setelah payment detected
-                  process.removeListener('payment-completed', paymentListener)
-
-                  await nicola.sendMessage(from, { delete: message.key })
-                  if (db.data.orderDeposit[sender] !== order || order.processed ||
-                    (order.status && order.status !== 'awaiting_payment')) return
-
-                  const credit = baseAmount + bonus + uniqueCode
-                  const previousSaldo = Number(db.data.users[sender].saldo || 0)
-                  db.data.users[sender].saldo = previousSaldo + credit
-                  try {
-                    setCachedSaldo(sender, db.data.users[sender].saldo)
-                  } catch {}
-
-                  const newSaldo = db.data.users[sender].saldo
-
-                  // Improvement: Optimize string building
-                  const successParts = [
-                    `✅ DEPOSIT BERHASIL`,
-                    '',
-                    `Saldo sebelum: Rp${toRupiah(previousSaldo)}`,
-                    `Bertambah: Rp${toRupiah(credit)}`,
-                    `Saldo sesudah: Rp${toRupiah(newSaldo)}`,
-                  ]
-                  const successText = successParts.join('\n')
-
-                  try {
-                    await dbHelper.recordSaldoHistory({
-                      userId: sender,
-                      action: 'deposit',
-                      method: 'qris',
-                      source: 'deposit',
-                      amount: credit,
-                      before: previousSaldo,
-                      after: newSaldo,
-                      actor: sender,
-                      refId: orderId,
-                      notes: `Bonus: Rp${toRupiah(bonus)}`,
-                    })
-                  } catch (historyError) {
-                    console.error(
-                      '❌ [DEPOSIT] Failed to record saldo history:',
-                      historyError.message
-                    )
-                  }
-
-                  try {
-                    if (!db.data.transaksi) db.data.transaksi = []
-                    const depositTransaction = {
-                      id: 'DEPOSIT',
-                      name: 'Deposit Saldo',
-                      price: credit,
-                      date: moment.tz('Asia/Jakarta').format('YYYY-MM-DD HH:mm:ss'),
-                      profit: 0,
-                      jumlah: 1,
-                      user: sender.split('@')[0],
-                      userRole: db.data.users[sender]?.role || 'bronze',
-                      reffId: orderId,
-                      metodeBayar: 'Deposit',
-                      payment_method: 'QRIS',
-                      status: 'completed',
-                      totalBayar: credit,
-                      type: 'deposit',
-                    }
-                    await db.appendTransaction(depositTransaction)
-                    if (typeof global.scheduleSave === 'function') {
-                      global.scheduleSave()
-                    }
-                  } catch (transactionError) {
-                    console.error(
-                      '❌ [DEPOSIT] Failed to record deposit transaction:',
-                      transactionError.message
-                    )
-                  }
-
-                  await nicola.sendMessage(from, { text: successText }, { quoted: m })
-
-                  // Send Telegram notification
-                  try {
-                    await sendPaymentNotification({
-                      amount: credit,
-                      phoneNumber: sender,
-                      orderId: orderId,
-                      type: 'deposit',
-                    })
-                  } catch (telegramError) {
-                    console.error(
-                      `⚠️ [DEPOSIT] Telegram notification failed:`,
-                      telegramError.message
-                    )
-                  }
-
-                  if (db.data.orderDeposit[sender]?.orderId === orderId) {
-                    delete db.data.orderDeposit[sender]
-                  }
-                  await db.save()
-                  console.log(
-                    `✅ [DEPOSIT] Transaction completed via webhook: ${orderId} - ${reffId}`
-                  )
-                }
-              } catch (error) {
-                console.error(`❌ [DEPOSIT] Error in webhook listener:`, error.message)
-              }
-            }
-
-            // The single global durable webhook listener processes this order.
-
             // Polling untuk timeout handling (jika webhook tidak datang)
-            let pollInterval = 2000 // Mulai dari 2 detik (lebih cepat)
-            const maxInterval = 10000 // Maksimal 10 detik (lebih cepat)
-            let pollCount = 0
-
-            const isCurrentPayment = () => {
-              const current = db.data.orderDeposit[sender]
-              return current?.orderId === orderId && !current.processed &&
-                (!current.status || current.status === 'awaiting_payment')
-            }
-            while (isCurrentPayment()) {
-              await sleep(pollInterval)
-              if (!isCurrentPayment()) break
-
-              if (pollCount < 10) {
-                pollInterval = Math.min(Math.floor(pollInterval * 1.2), maxInterval)
+            // Durable webhook worker alone owns credit; monitor only owns expiry.
+            depositMonitor.run(async () => {
+              const isCurrentPayment = () => {
+                const current = db.data.orderDeposit[sender]
+                return !depositMonitor.stopping && current?.orderId === orderId && !current.processed &&
+                  (!current.status || current.status === 'awaiting_payment')
               }
-              pollCount++
-
-              if (Date.now() >= expirationTime) {
-                // Remove listener saat timeout
-                process.removeListener('payment-completed', paymentListener)
-                await nicola.sendMessage(from, { delete: message.key })
-                if (!isCurrentPayment()) break
-                reply('Deposit dibatalkan karena melewati batas waktu 30 menit.')
-                if (isCurrentPayment()) delete db.data.orderDeposit[sender]
-                break
+              while (isCurrentPayment()) {
+                await sleep(1000)
+                if (!isCurrentPayment()) return
+                if (Date.now() < expirationTime) continue
+                const candidate = db.data.orderDeposit[sender]
+                if (!(await cancelDeposit({pg,sender,orderId,state:'expired'}))) return
+                if (db.data.orderDeposit[sender] === candidate) delete db.data.orderDeposit[sender]
+                try { await nicola.sendMessage(from, {delete: message.key}) } catch {}
+                await reply('Deposit dibatalkan karena melewati batas waktu 30 menit.')
+                return
               }
+            }).catch(error => console.error('[DEPOSIT] Monitor failed:',error.message))
 
-              // Fallback: Cek webhook dari PostgreSQL database (karena dashboard-api dan bot-wa adalah process terpisah)
-              if (pollCount % 2 === 0) {
-                // Cek setiap 2 polling cycle (sekitar 4-8 detik) - lebih cepat untuk deteksi
-                try {
-                  if (usePg && pg) {
-                    // Query dari PostgreSQL
-                    const orderAmount = Number(totalAmount)
-                    const tolerance = 1 // Tolerance 1 rupiah untuk handle decimal
-                    const orderCreatedAt = new Date(createdAtTs)
-
-                    const result = await pg.query(
-                      `SELECT id, order_id, transaction_id, transaction_status, payment_type, gross_amount, settlement_time, webhook_data, created_at
-               FROM midtrans_webhooks
-               WHERE processed = false 
-                 AND transaction_status IN ('settlement', 'capture')
-                 AND ABS(gross_amount - $1) < $2
-                 AND created_at >= $3
-                 AND order_id LIKE 'DEP-%'
-               ORDER BY created_at DESC
-               LIMIT 10`,
-                      [orderAmount, tolerance, orderCreatedAt]
-                    )
-                    if (!isCurrentPayment()) break
-
-                    if (result.rows.length > 0) {
-                      console.log(
-                        `🔍 [DEPOSIT] Found ${result.rows.length} unprocessed webhooks from PostgreSQL, looking for amount Rp${orderAmount}, created after ${orderCreatedAt.toISOString()}`
-                      )
-                    }
-
-                    for (const row of result.rows) {
-                      const webhookAmount = Number(row.gross_amount || 0)
-                      const amountDiff = Math.abs(webhookAmount - orderAmount)
-                      const isAmountMatch = amountDiff < tolerance
-                      const webhookCreatedAt = new Date(row.created_at)
-                      const isTimeValid = webhookCreatedAt >= orderCreatedAt
-                      const isOrderIdValid = String(row.order_id || '').startsWith('DEP-')
-
-                      console.log(
-                        `  - Webhook: OrderID: ${row.order_id}, Amount Rp${webhookAmount}, Created: ${webhookCreatedAt.toISOString()}, AmountMatch: ${isAmountMatch}, TimeValid: ${isTimeValid}, OrderIDValid: ${isOrderIdValid}`
-                      )
-
-                      if (isAmountMatch && isTimeValid && isOrderIdValid) {
-                        console.log(
-                          `✅ [DEPOSIT] Payment detected via PostgreSQL webhook: Amount Rp${webhookAmount}, OrderID: ${row.order_id}`
-                        )
-
-                        // Mark as processed di PostgreSQL
-                        await pg.query(
-                          `UPDATE midtrans_webhooks 
-                   SET processed = true, processed_at = now() 
-                   WHERE id = $1`,
-                          [row.id]
-                        )
-                        if (!isCurrentPayment()) break
-
-                        // Trigger same processing as webhook listener
-                        paymentListener({
-                          orderId: row.order_id || orderId,
-                          transactionStatus: row.transaction_status,
-                          gross_amount: webhookAmount,
-                          paymentType: row.payment_type,
-                          settlementTime: row.settlement_time,
-                        })
-                        break
-                      }
-                    }
-                  } else {
-                    // Fallback ke JSON database jika PostgreSQL tidak tersedia
-                    const webhooks = db.data.midtransWebhooks || []
-                    const unprocessedWebhooks = webhooks.filter(
-                      (w) => !w.processed && w.gross_amount
-                    )
-
-                    if (unprocessedWebhooks.length > 0) {
-                      console.log(
-                        `🔍 [DEPOSIT] Checking ${unprocessedWebhooks.length} unprocessed webhooks from JSON, looking for amount Rp${totalAmount}, created after ${new Date(createdAtTs).toISOString()}`
-                      )
-                    }
-
-                    for (const webhook of unprocessedWebhooks) {
-                      const webhookAmount = Number(webhook.gross_amount || 0)
-                      const amountDiff = Math.abs(webhookAmount - Number(totalAmount))
-                      const isAmountMatch = amountDiff < 1
-                      const isStatusPaid = /(settlement|capture)/i.test(
-                        String(webhook.transactionStatus)
-                      )
-                      const webhookTimestamp = webhook.timestamp || 0
-                      const isTimeValid = webhookTimestamp >= createdAtTs
-                      const isOrderIdValid = String(webhook.orderId || '').startsWith('DEP-')
-
-                      console.log(
-                        `  - Webhook: OrderID: ${webhook.orderId}, Amount Rp${webhookAmount}, Status: ${webhook.transactionStatus}, Timestamp: ${new Date(webhookTimestamp).toISOString()}, AmountMatch: ${isAmountMatch}, TimeValid: ${isTimeValid}, OrderIDValid: ${isOrderIdValid}`
-                      )
-
-                      if (isAmountMatch && isStatusPaid && isTimeValid && isOrderIdValid) {
-                        console.log(
-                          `✅ [DEPOSIT] Payment detected via JSON webhook: Amount Rp${webhookAmount}, OrderID: ${webhook.orderId}`
-                        )
-
-                        // Mark as processed
-                        webhook.processed = true
-                        if (typeof db.save === 'function') {
-                          await db.save()
-                          if (!isCurrentPayment()) break
-                        }
-
-                        // Trigger same processing as webhook listener
-                        paymentListener({
-                          orderId: webhook.orderId || orderId,
-                          transactionStatus: webhook.transactionStatus,
-                          gross_amount: webhook.gross_amount,
-                        })
-                        break
-                      }
-                    }
-                  }
-                } catch (dbError) {
-                  // Ignore database errors
-                  console.log(`⚠️ [DEPOSIT] Database webhook check failed:`, dbError.message)
-                }
-              }
-            }
-
-            // Remove listener jika loop selesai (timeout atau payment detected)
-            try {
-              process.removeListener('payment-completed', paymentListener)
-            } catch {}
+            // Remove listener jika loop selesai: durable worker is the sole settlement owner.
           } catch (error) {
             console.error(`Error creating QRIS DEPOSIT for ${sender}:`, error)
             reply('Gagal membuat QR Code deposit. Silakan coba lagi.')
@@ -6384,15 +6195,20 @@ Jika pesan ini sampai, sistem berfungsi normal.`
             }
             requestPendingOrderSave()
 
+            let productAllocation=null
+            let productQrSendAttempted=false
             try {
               // Hitung harga
               let totalHarga = Number(hargaProduk(data[0], db.data.users[sender].role)) * jumlah
               const orderId = `MID-${reffId}-${Date.now()}`
               if (!p0Store) throw new Error('Static QRIS requires PostgreSQL durability')
               const staticPayment = await p0Store.allocateStaticPayment({
-                orderId, userId: sender, baseAmount: totalHarga, validMinutes: 30,
+                orderId, userId: sender, baseAmount: totalHarga, validMinutes: 10,
+                product: {productId:data[0],quantity:jumlah,context:{...db.data.order[sender],id:data[0],jumlah,from,reffId,createdAt:createdAtTs,metode:'MIDTRANS'}},
                 minCode: 77, maxCode: 150, randomize: true,
               }, pg)
+              productAllocation=orderId
+              await db.refreshProductSnapshot(data[0])
               const totalAmount = Number(staticPayment.amount)
               const uniqueCode = totalAmount - totalHarga
               const ledgerSnapshot = { name: db.data.produk[data[0]].name,
@@ -6452,6 +6268,7 @@ Jika pesan ini sampai, sistem berfungsi normal.`
                 `⏰ Batas waktu: sebelum ${formattedTime}\n` +
                 `Jika ingin membatalkan, ketik *${prefix}batal*`
 
+              productQrSendAttempted=true
               const message = await nicola.sendMessage(
                 from,
                 {
@@ -6568,7 +6385,7 @@ Jika pesan ini sampai, sistem berfungsi normal.`
                   // Remove listener saat timeout. Persistent auto-delete owns the QR bubble.
                   process.removeListener('payment-completed', paymentListener)
                   if (!isCurrentPayment()) break
-                  reply('Pembayaran dibatalkan karena melewati batas waktu 30 menit.')
+                  reply('Pembayaran dibatalkan karena melewati batas waktu 10 menit.')
                   if (isCurrentPayment()) delete db.data.order[sender]
                   requestPendingOrderSave()
                   break
@@ -6724,6 +6541,11 @@ Jika pesan ini sampai, sistem berfungsi normal.`
                 }
               }
             } catch (error) {
+              if(productAllocation) {
+                if(productQrSendAttempted) return reply('Status QR belum pasti. Pesanan tetap menunggu pembayaran sampai batas 10 menit; jangan bayar dua kali.')
+                if(!(await p0Store.cancelOrder(productAllocation,'cancelled',pg))) return
+                await db.refreshProductSnapshot(data[0])
+              }
               const diagnostic = error && error.diagnostic
                 ? error.diagnostic
                 : { classification: 'internal_error' }
@@ -7008,12 +6830,12 @@ Jika pesan ini sampai, sistem berfungsi normal.`
                 const dataAkun = i.split('|')
                 detailParts.push(
                   `│ 📧 Email: ${dataAkun[0] || 'Tidak ada'}`,
-                  `│ 🔐 Password: ${dataAkun[1] || 'Tidak ada'}`,
-                  `│ 👤 Profil: ${dataAkun[2] || 'Tidak ada'}`,
-                  `│ 🔢 Pin: ${dataAkun[3] || 'Tidak ada'}`,
-                  `│ 🔒 2FA: ${dataAkun[4] || 'Tidak ada'}`,
-                  ''
+                  `│ 🔐 Password: ${dataAkun[1] || 'Tidak ada'}`
                 )
+                if (dataAkun[2]) detailParts.push(`│ 👤 Profil: ${dataAkun[2]}`)
+                if (dataAkun[3]) detailParts.push(`│ 🔢 Pin: ${dataAkun[3]}`)
+                if (dataAkun[4]) detailParts.push(`│ 🔒 2FA: ${dataAkun[4]}`)
+                detailParts.push('')
               })
 
               // Tambahkan SNK
@@ -7051,7 +6873,7 @@ Jika pesan ini sampai, sistem berfungsi normal.`
                   [
                     {
                       destination: recipientNumber,
-                      payload: { text: detailAkunCustomer },
+                      payload: { text: detailAkunCustomer, otpPurchase: require('./lib/purchase-otp').purchaseSpec({ productId: data[0], productName: db.data.produk[data[0]].name, items: dataStok }) },
                       dedupeKey: `${fulfillmentId}:account`,
                     },
                   ],
@@ -7349,12 +7171,13 @@ Jika pesan ini sampai, sistem berfungsi normal.`
               }
 
               if (db.data.orderDeposit && db.data.orderDeposit[quotedSender] !== undefined) {
-                try {
-                  await nicola.sendMessage(db.data.orderDeposit[quotedSender].from, {
-                    delete: db.data.orderDeposit[quotedSender].key,
-                  })
-                } catch {}
-                delete db.data.orderDeposit[quotedSender]
+                const candidate = db.data.orderDeposit[quotedSender]
+                if (!(await cancelDeposit({pg, sender:quotedSender, orderId:candidate.orderId}))) {
+                  await reply('Deposit sudah dibayar atau sedang diperiksa dan tidak dapat dibatalkan.')
+                  break
+                }
+                if (db.data.orderDeposit[quotedSender] === candidate) delete db.data.orderDeposit[quotedSender]
+                try { await nicola.sendMessage(candidate.from, {delete:candidate.key}) } catch {}
                 cancelled = true
               }
 
@@ -7398,12 +7221,13 @@ Jika pesan ini sampai, sistem berfungsi normal.`
           }
 
           if (db.data.orderDeposit && db.data.orderDeposit[sender] !== undefined) {
-            try {
-              await nicola.sendMessage(db.data.orderDeposit[sender].from, {
-                delete: db.data.orderDeposit[sender].key,
-              })
-            } catch {}
-            delete db.data.orderDeposit[sender]
+            const candidate = db.data.orderDeposit[sender]
+            if (!(await cancelDeposit({pg, sender:sender, orderId:candidate.orderId}))) {
+              await reply('Deposit sudah dibayar atau sedang diperiksa dan tidak dapat dibatalkan.')
+              break
+            }
+            if (db.data.orderDeposit[sender] === candidate) delete db.data.orderDeposit[sender]
+            try { await nicola.sendMessage(candidate.from, {delete:candidate.key}) } catch {}
             cancelled = true
           }
 

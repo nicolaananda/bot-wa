@@ -172,11 +172,49 @@ class DatabasePG {
 
   async saveOrders() {
     const orders = cloneJson(this._data.order || {})
-    await query(
-      'INSERT INTO kv_store(key,value) VALUES ($1,$2::jsonb) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value,updated_at=now()',
-      ['order', JSON.stringify(orders)]
-    )
-    this._persisted.kv.set('order', JSON.stringify(orders))
+    const baseline = JSON.parse(this._persisted.kv.get('order') || '{}')
+    const client = await getClient()
+    let merged
+    try {
+      await client.query('BEGIN')
+      await client.query("INSERT INTO kv_store(key,value) VALUES('order','{}') ON CONFLICT DO NOTHING")
+      merged = (await client.query("SELECT value FROM kv_store WHERE key='order' FOR UPDATE")).rows[0].value
+      for (const user of new Set([...Object.keys(baseline), ...Object.keys(orders)])) {
+        if (JSON.stringify(orders[user]) === JSON.stringify(baseline[user])) continue
+        const next = orders[user]
+        if (JSON.stringify(merged[user]) !== JSON.stringify(baseline[user]) &&
+            !(next?.orderId && merged[user]?.orderId === next.orderId)) {
+          // A completed order may have been removed durably by cleanup while
+          // this process still holds its old baseline. Permit only a distinct
+          // replacement after proving that old lifecycle is terminal.
+          const previousId = baseline[user]?.orderId
+          const replacesCleared = merged[user] === undefined && previousId &&
+            next?.orderId && next.orderId !== previousId
+          if (!replacesCleared) continue
+          const previousState = (await client.query(
+            'SELECT status FROM business_orders WHERE order_id=$1', [previousId]
+          )).rows[0]?.status
+          if (!['expired', 'cancelled', 'completed'].includes(previousState)) continue
+        }
+        if (next?.orderId) {
+          const state = (await client.query('SELECT status FROM business_orders WHERE order_id=$1', [next.orderId])).rows[0]?.status
+          if (['expired','cancelled','completed'].includes(state)) { delete merged[user]; continue }
+        }
+        if (next === undefined) delete merged[user]
+        else merged[user] = next
+      }
+      await client.query("UPDATE kv_store SET value=$1::jsonb,updated_at=now() WHERE key='order'", [JSON.stringify(merged)])
+      await client.query('COMMIT')
+    } catch (error) {
+      await client.query('ROLLBACK')
+      throw error
+    } finally { client.release() }
+    for (const user of new Set([...Object.keys(orders), ...Object.keys(merged)])) {
+      if (JSON.stringify(this._data.order?.[user]) !== JSON.stringify(orders[user])) continue
+      if (merged[user] === undefined) delete this._data.order[user]
+      else this._data.order[user] = cloneJson(merged[user])
+    }
+    this._persisted.kv.set('order', JSON.stringify(merged))
     return true
   }
 
@@ -194,6 +232,17 @@ class DatabasePG {
     if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(id) ||
         ['__proto__', 'constructor', 'prototype'].includes(id))
       throw new Error('Invalid product code')
+  }
+
+  async deleteProduct(id) {
+    this._validateProductCode(id)
+    const result = await query(`DELETE FROM produk WHERE id=$1 AND NOT EXISTS
+      (SELECT 1 FROM business_orders WHERE product_id=$1 AND status NOT IN ('completed','expired','cancelled')) RETURNING id`, [id])
+    if (!result.rowCount) throw new Error('Product has an active reservation or is missing')
+    delete this._data.produk[id]
+    this._persisted.produk.delete(id)
+    this._productSqlBaseline.delete(id)
+    return true
   }
 
   async createProduct(id, value) {
@@ -250,6 +299,11 @@ class DatabasePG {
     this._persisted.produk.set(newId, JSON.stringify(product))
     this._productSqlBaseline.delete(newId)
     return product
+  }
+
+  async refreshReservationState() {
+    await this.saveOrders()
+    for (const id of Object.keys(this._data.produk || {})) await this.refreshProductSnapshot(id)
   }
 
   async refreshProductSnapshot(productId) {
@@ -475,10 +529,7 @@ class DatabasePG {
     const removedOrders = removeExpiredOrders(this._data && this._data.order)
     if (!removedOrders) return 0
 
-    await query(
-      'INSERT INTO kv_store(key, value) VALUES ($1, $2::jsonb) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()',
-      ['order', JSON.stringify(this._data.order)]
-    )
+    await this.saveOrders()
     this.logger.log(`[DBPG] Removed ${removedOrders} expired pending order(s)`)
     return removedOrders
   }
@@ -618,6 +669,7 @@ class DatabasePG {
       const serialized = JSON.stringify(value)
       if (this._persisted.kv.get(key) === serialized) continue
       try {
+        if (key === 'order') { await this.saveOrders(); continue }
         await query(
           'INSERT INTO kv_store(key, value) VALUES ($1, $2::jsonb) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()',
           [key, serialized]
