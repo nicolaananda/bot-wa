@@ -1108,7 +1108,7 @@ if (!global.midtransWebhookListenerSetup) {
                         orderId,
                         userId: sender,
                         amount: Number(totalAmount),
-                        hostId: host.accountId || host.userId || host.label,
+                        hostId: JSON.stringify([String(host.accountId), String(host.userId || "me").trim().toLowerCase()]),
                         startsAt,
                         endsAt: new Date(
                           startsAt.getTime() + Number(zoomDetail.durationMinutes) * 60000
@@ -2622,7 +2622,7 @@ module.exports = async (nicola, m, mek) => {
                               {
                                 orderId: zoomOrderId,
                                 userId: sender,
-                                hostId: host.accountId || host.userId || host.label,
+                                hostId: JSON.stringify([String(host.accountId), String(host.userId || "me").trim().toLowerCase()]),
                                 startsAt,
                                 endsAt: new Date(
                                   startsAt.getTime() + Number(parsed.durationMinutes) * 60000
@@ -2654,6 +2654,7 @@ module.exports = async (nicola, m, mek) => {
                 }
 
                 if (!poolResult.ok) {
+                  console.warn("[ZOOM-POOL-FAIL]", JSON.stringify({tier, startAtUtcMs: startUtcMs, durationMinutes: parsed.durationMinutes, error: poolResult.error, reasons: (poolResult.reasons || []).map(r => ({status:r.status, reason:r.reason, detail: r.status === "busy" ? "capacity exhausted" : String(r.detail || "").replace(/[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}/g,"[email]")}))}));
                   delete db.data.zoomFlow[sender]
                   if (poolResult.error === 'POOL_EMPTY') {
                     return reply(
